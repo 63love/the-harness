@@ -150,11 +150,6 @@ REMEMBER = {"step": "once"}
 # The words /approve takes: what an answer keeps beyond the one step (runtime/safety/input.py REMEMBER).
 APPROVE_WORDS = KEPT[1:]
 
-HELP = ("Type a message for the agent, or a command: "
-        + ", ".join(f"/{name}" + (f" {command.words}" if command.words else "")
-                    + (f" ({command.note})" if command.note else "") for name, command in COMMANDS.items()
-                    if command.method and not command.hidden or name == "help") + ".")
-
 
 def find(word: str):
     """(name, Command) of the chat's command `word` (its name or an alias), or None."""

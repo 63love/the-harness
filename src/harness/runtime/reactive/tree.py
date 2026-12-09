@@ -946,66 +946,6 @@ def message(function, *arguments) -> dict:
             **({"files": files[:REPORT_FILES]} if files else {})}
 
 
-def message(function, *arguments) -> dict:
-    """What a report function (a node's report=, a program's until(report=)) returns, as the
-    message the model reads. It returns what a message holds, alone or in a list, in the
-    order given: text; plain data (told as JSON); a picture (what look() or get_observation()
-    returned, or an RGB array); a file (a pathlib.Path: an image file as its picture, a folder
-    as its names, any other file as its text). {"says": the text, "shows": [{"caption",
-    "image_url"}], "files": [{"name", "text"}]}, each only where there is something; the text
-    at most SAID_CHARS, REPORT_PICTURES pictures, REPORT_FILES files of FILE_CHARS each. What
-    went wrong where the function raises is the text."""
-    import json
-    import os
-    from pathlib import Path
-
-    if function is None:
-        return {}
-    texts, shows, files = [], [], []
-
-    def add(item, depth=0):
-        if item is None:
-            return
-        if isinstance(item, str):
-            texts.append(item)
-        elif isinstance(item, os.PathLike):
-            path = Path(item)
-            if not path.exists():
-                texts.append(f"(no file {path})")
-            elif path.is_dir():
-                names = sorted(child.name + ("/" if child.is_dir() else "") for child in path.iterdir())
-                files.append({"name": str(path), "text": "\n".join(names[:500])})
-            elif path.suffix.lower() in _PICTURES:
-                from harness.core.codec import data_url
-
-                shows.append({"caption": path.name, "image_url": data_url(path.read_bytes(), _PICTURES[path.suffix.lower()])})
-            else:
-                text = path.read_text(encoding="utf-8", errors="replace")
-                files.append({"name": str(path), "text": text if len(text) <= FILE_CHARS
-                              else text[:FILE_CHARS] + f" ... [{len(text) - FILE_CHARS} more characters]"})
-        elif isinstance(getattr(item, "_urls", None), dict):
-            shows.extend({"caption": str(name), "image_url": url} for name, url in item._urls.items())
-        elif isinstance(item, (list, tuple)) and depth < 3:
-            for each in item:
-                add(each, depth + 1)
-        elif hasattr(item, "shape") and hasattr(item, "dtype"):
-            from harness.core.codec import image_data_url
-
-            shows.append({"caption": "", "image_url": image_data_url(item, "jpeg")})
-        else:
-            texts.append(json.dumps(item, default=str, ensure_ascii=False))
-
-    try:
-        add(function(*arguments))
-    except BaseException as error:
-        texts.append(f"(its report raised {type(error).__name__}: {error})")
-    text = " ".join(part for part in texts if part)
-    if len(text) > SAID_CHARS:
-        text = text[:SAID_CHARS] + "..."
-    return {**({"says": text} if text else {}), **({"shows": shows[:REPORT_PICTURES]} if shows else {}),
-            **({"files": files[:REPORT_FILES]} if files else {})}
-
-
 def said(function, *arguments):
     """The text of what a report function returns (message), or None."""
     return message(function, *arguments).get("says")
