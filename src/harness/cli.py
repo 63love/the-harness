@@ -2113,6 +2113,8 @@ def _the_chat(host, identity: str, args, *, ask: bool) -> str | None:
         return None
     rows = host.get(f"/api/agent/chats?identity={quote(identity)}")["chats"]
     if args.continue_last:
+        if not rows:
+            raise UsageError("no chats yet for this identity: run the-harness without -c to start one")
         return max(rows, key=lambda row: row["updated"])["chat"]
     wanted = args.session.strip()
     if not wanted:
