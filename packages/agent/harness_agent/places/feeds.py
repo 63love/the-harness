@@ -27,7 +27,6 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
@@ -1048,15 +1047,80 @@ class FeedWatch:
         save(self.path, self._data)
 
     @staticmethod
-    def _default_fetch(url: str) -> tuple[bytes, str]:
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": ARTICLE_USER_AGENT},
-        )
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_SECONDS) as resp:
-            ctype = str(resp.headers.get("Content-Type") or "")
-            blob = resp.read(MAX_FETCH_BYTES)
-            return blob, ctype
+    def _default_fetch(url: str, *, trusted: bool = True) -> tuple[bytes, str]:
+        """Fetch a feed or page.
+
+        A `trusted` URL is one the owner chose themselves (a subscribe or a refresh): it is
+        fetched as given and may point at any address, including one on the owner's own
+        machine. An untrusted URL is one the server or an untrusted page chose: a redirect
+        target, or a feed auto-discovered from page HTML. It is fetched only through the
+        article fetcher's L4 SSRF guard: strict http:80 / https:443, no userinfo, no
+        local/internal hostnames, every DNS record validated public, and a direct socket to a
+        pinned IP. A redirect is always untrusted, whatever the first hop was. (urllib.request
+        followed redirects and resolved hostnames with none of these checks.) A blocked or
+        failed fetch raises, which subscribe/discover/refresh already treat as the feed
+        failing this round."""
+        current_url = str(url or "").strip()
+        for hop in range(MAX_ARTICLE_REDIRECTS + 1):
+            conn: http.client.HTTPConnection
+            if trusted and hop == 0:
+                parsed = urllib.parse.urlsplit(current_url)
+                scheme = (parsed.scheme or "").lower()
+                host = (parsed.hostname or "").strip()
+                if scheme not in ("http", "https") or not host:
+                    raise ValueError("feed URL must be an http:// or https:// address")
+                port = parsed.port or (443 if scheme == "https" else 80)
+                path = parsed.path or "/"
+                target = f"{path}?{parsed.query}" if parsed.query else path
+                host_header = f"[{host}]" if ":" in host else host
+                if scheme == "https":
+                    conn = http.client.HTTPSConnection(host, port=port, timeout=FETCH_TIMEOUT_SECONDS)
+                else:
+                    conn = http.client.HTTPConnection(host, port=port, timeout=FETCH_TIMEOUT_SECONDS)
+            else:
+                checked = _validate_article_url(current_url)
+                pinned_ip = _resolve_pinned_public_ip(checked["hostname"], checked["port"])
+                target, host_header = checked["target"], checked["host_header"]
+                if checked["scheme"] == "https":
+                    conn = _PinnedHTTPSConnection(
+                        checked["hostname"], pinned_ip=pinned_ip, port=checked["port"],
+                        timeout=FETCH_TIMEOUT_SECONDS,
+                    )
+                else:
+                    conn = _PinnedHTTPConnection(
+                        checked["hostname"], pinned_ip=pinned_ip, port=checked["port"],
+                        timeout=FETCH_TIMEOUT_SECONDS,
+                    )
+            try:
+                conn.request(
+                    "GET",
+                    target,
+                    headers={
+                        "Host": host_header,
+                        "User-Agent": ARTICLE_USER_AGENT,
+                        "Accept-Encoding": "identity",
+                        "Connection": "close",
+                    },
+                )
+                resp = conn.getresponse()
+                status = int(resp.status)
+                if status in (301, 302, 303, 307, 308):
+                    location = str(resp.getheader("Location") or "").strip()
+                    if not location or hop >= MAX_ARTICLE_REDIRECTS:
+                        raise ValueError(f"feed fetch stopped at an HTTP {status} redirect")
+                    current_url = urllib.parse.urljoin(current_url, location).strip()
+                    continue
+                if status < 200 or status >= 300:
+                    raise ValueError(f"feed fetch got HTTP {status}")
+                ctype = str(resp.getheader("Content-Type") or "")
+                blob = resp.read(MAX_FETCH_BYTES)
+                return blob, ctype
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        raise ValueError("feed fetch exceeded its redirect limit")
 
     @staticmethod
     def _default_fetch_article(url: str) -> dict[str, Any]:
@@ -1298,7 +1362,13 @@ class FeedWatch:
             candidates = discover_alternate_feeds(raw_bytes, clean_url)[:MAX_DISCOVERY_CANDIDATES]
             for cand_url in candidates:
                 try:
-                    cand_bytes, cand_ctype = self._fetcher(cand_url)
+                    # Candidates come from untrusted page HTML, so fetch them through the SSRF
+                    # guard rather than as an owner-supplied URL. A caller-injected fetcher
+                    # owns its own safety and is used as given.
+                    if self._fetcher is type(self)._default_fetch:
+                        cand_bytes, cand_ctype = self._default_fetch(cand_url, trusted=False)
+                    else:
+                        cand_bytes, cand_ctype = self._fetcher(cand_url)
                     cand_title, cand_items, cand_type = parse_feed_payload_with_type(
                         cand_bytes,
                         cand_url,

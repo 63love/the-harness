@@ -901,6 +901,51 @@ class FeedsArticleReaderTests(TestCase):
         bulk_watch.read_article(bfid, "g0")
         self.assertEqual(len(bulk_fetches), 19)
 
+    def test_07_untrusted_feed_fetch_applies_the_article_ssrf_guards(self):
+        # A redirect target, or a feed auto-discovered from untrusted page HTML, is fetched
+        # with trusted=False and must get the same L4 SSRF guard as the article fetcher. An
+        # owner-supplied (trusted) URL may still point at any address, including localhost.
+        from harness_agent.places.feeds import FeedWatch
+
+        blocked = (
+            "ftp://example.com/feed.xml",
+            "http://user:pass@example.com/feed.xml",
+            "http://localhost/feed.xml",
+            "https://metadata.internal/feed.xml",
+            "http://example.com:8080/feed.xml",
+            "http://127.0.0.1/feed.xml",
+            "http://[::1]/feed.xml",
+            "http://[::ffff:127.0.0.1]/feed.xml",
+            "http://169.254.169.254/latest/meta-data",
+        )
+        with mock.patch("socket.create_connection") as never_connect:
+            for bad in blocked:
+                with self.assertRaises(ValueError, msg=f"expected block for {bad!r}"):
+                    FeedWatch._default_fetch(bad, trusted=False)
+            self.assertEqual(never_connect.call_count, 0)  # refused before any socket
+
+        # A multi-record DNS answer where one record is private is refused before connecting,
+        # so an untrusted fetch cannot be pointed at an internal host via DNS.
+        with (
+            mock.patch(
+                "socket.getaddrinfo",
+                return_value=[
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.9", 80)),
+                ],
+            ),
+            mock.patch("socket.create_connection") as mock_connect,
+        ):
+            with self.assertRaises(ValueError):
+                FeedWatch._default_fetch("http://dual-record.example/feed.xml", trusted=False)
+            self.assertEqual(mock_connect.call_count, 0)
+
+        # An owner-supplied (trusted) URL is not blocked at validation: a local address is
+        # allowed through to the connection attempt rather than refused as SSRF.
+        with mock.patch("http.client.HTTPConnection.request", side_effect=OSError("no server")):
+            with self.assertRaises(OSError):
+                FeedWatch._default_fetch("http://127.0.0.1:9/feed.xml", trusted=True)
+
 
 if __name__ == "__main__":
     import unittest
