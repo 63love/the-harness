@@ -92,6 +92,28 @@ class StartAndStop(unittest.TestCase):
         self.assertNotIn("not started", told(layer.digest(), {}))
 
 
+class Backoff(unittest.TestCase):
+    def test_a_periodic_node_under_an_inactive_parent_does_not_keep_the_tree_due(self):
+        # A node under one whose condition does not hold is never reached, so its `every`
+        # timer never advances; it must not report the tree as perpetually due (that would
+        # spin the tick at full speed with no backoff, runtime/tick.py).
+        layer = Reflexes(0.05)
+        layer.set("gate", lambda view: True, lambda: None)
+        layer.set("beat", lambda view: True, lambda: None, under="gate", every=1.0)
+        layer.nodes["beat"].next_at = 0.0                      # overdue
+        self.assertIsNone(layer.next_due(0.0))                 # parent not judged yet: it waits
+        layer.nodes["gate"].holds = True                       # parent held when last judged
+        self.assertEqual(layer.next_due(0.0), 0.0)             # the overdue timer is due now
+        layer.nodes["gate"].holds = False                      # parent did not hold
+        self.assertIsNone(layer.next_due(0.0))                 # it waits; the tree is not kept due
+
+    def test_a_top_level_periodic_node_is_due_with_no_parent_above_it(self):
+        layer = Reflexes(0.05)
+        layer.set("beat", lambda view: True, lambda: None, every=1.0)
+        layer.nodes["beat"].next_at = 0.0
+        self.assertEqual(layer.next_due(0.0), 0.0)             # no ancestor to wait on
+
+
 class FromALibrary(unittest.TestCase):
     def test_a_node_a_library_puts_into_the_tree_is_not_started_until_the_model_starts_it(self):
         layer = Reflexes(0.05)

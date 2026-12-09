@@ -782,6 +782,21 @@ class Reflexes:
             above = self.nodes.get(above.under) if above.under is not None else None
         return True
 
+    def _above_held(self, node) -> bool:
+        """Whether the nodes above `node` all held when last judged (their cached `holds`),
+        judging nothing again. A periodic node is advanced and fires only while every node
+        above it holds (walk() does not reach the subtree under a condition that does not
+        hold, so its `next_at` stops moving). Counting such a node in next_due() would report
+        the tree as perpetually on time, and the tick would re-judge at full speed with no
+        backoff. Its `next_at` is left untouched, so it is due at once when its ancestors hold
+        again, as it was before."""
+        above = self.nodes.get(node.under) if node.under is not None else None
+        while above is not None:
+            if above.holds is not True:
+                return False
+            above = self.nodes.get(above.under) if above.under is not None else None
+        return True
+
     def stops(self) -> bool:
         """Whether a node ends what runs (those are judged at every step of an execution)."""
         return any(self._ends_what_runs(node) for node in self.nodes.copy().values())
@@ -871,7 +886,7 @@ class Reflexes:
         """Seconds until the tree is due on time (0 when it is), None when it never is."""
         due = [node.next_at for node in self.nodes.copy().values()
                if node.every is not None and node.event is None and not node.stops and not node.set_aside
-               and not node.stopped]
+               and not node.stopped and self._above_held(node)]
         if self.wake_at is not None:
             due.append(self.wake_at)
         return max(0.0, min(due) - now) if due else None
