@@ -105,7 +105,7 @@ The core install (`pip` / `npm`) stays small and standard-library Python. Enviro
 | Package | What it is | Depends on | Provides |
 |---|---|---|---|
 | [acp](https://harness.lmms-lab.com/packages/acp/) | The Harness as an Agent Client Protocol agent for editors such as Zed | – | commands acp |
-| [agent](https://harness.lmms-lab.com/packages/agent/) | Ghost Bot: persistent identity, multi-turn dialogue and private memory over the Harness task engine | – | commands agent, calendar, channels, commons, feeds, ghost, showcase, skills, usage |
+| [agent](https://harness.lmms-lab.com/packages/agent/) | Ghost Bot: persistent identity, multi-turn dialogue and private memory over the Harness task engine | – | commands agent, calendar, cdl, channels, commons, feeds, ghost, showcase, skills, usage |
 | [app](https://harness.lmms-lab.com/packages/app/) | The Harness app: the chats, the calendar and the settings of every identity, in a page of the session host | – | commands app |
 | [browser](https://harness.lmms-lab.com/packages/browser/) | Search and browse the web in a background browser | computer | skills browser; benches browser |
 | [computer](https://harness.lmms-lab.com/packages/computer/) | Control a computer: its desktop, its applications in the background, displays of its own | – | embodiments computer, ubuntu; skills desktop, physical, screens, windowtools; benches computer |
