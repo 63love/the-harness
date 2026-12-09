@@ -400,9 +400,12 @@ class QQSpace:
         segments = msg.get("message")
         if isinstance(segments, str):
             segments = [{"type": "text", "data": {"text": segments}}]
-        text = "".join(s["data"].get("text", "") for s in segments if s.get("type") == "text").strip()
-        mentioned = any(s.get("type") == "at" and str(s["data"].get("qq")) == self.self_id for s in segments)
-        reply_to = next((str(s["data"].get("id")) for s in segments if s.get("type") == "reply"), None)
+        # The segments come from an outside QQ user: a non-list payload, a non-dict segment, or
+        # one without its "data" must be dropped, not raise out of the receive loop.
+        segments = [s for s in segments if isinstance(s, dict)] if isinstance(segments, list) else []
+        text = "".join((s.get("data") or {}).get("text", "") for s in segments if s.get("type") == "text").strip()
+        mentioned = any(s.get("type") == "at" and str((s.get("data") or {}).get("qq")) == self.self_id for s in segments)
+        reply_to = next((str((s.get("data") or {}).get("id")) for s in segments if s.get("type") == "reply"), None)
         named = mentioned or (reply_to is not None and reply_to in self.sent_ids)
         sender = msg.get("sender") or {}
         name = sender.get("card") or sender.get("nickname") or user

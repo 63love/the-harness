@@ -523,3 +523,45 @@ class QQChannel(unittest.TestCase):
         self.assertEqual(escalated, ["what is 2 + 3?"])
         self.assertEqual(self.sim.sent[-1]["message"], [{"type": "reply", "data": {"id": str(self.sim._message_id - 1)}},
                                                       {"type": "text", "data": {"text": "5"}}])
+
+
+class QQMalformedSegments(unittest.TestCase):
+    """A message's `message` payload comes from an outside QQ user, so a malformed one must be
+    dropped rather than raise out of the OneBot receive loop."""
+
+    def _space(self):
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages" / "qq"))
+        from harness_qq import space as qq
+
+        settings = qq.Settings(None)
+        settings.groups = {"123": "all"}
+        space = qq.QQSpace("ws://127.0.0.1:0", settings=settings)
+        space.self_id = "999"
+        return space
+
+    def test_malformed_segments_are_dropped_not_raised(self):
+        space = self._space()
+        base = {"message_type": "group", "group_id": "123", "user_id": "111"}
+        malformed = [
+            None,                               # key absent -> None, not a list
+            ["x", 7, None],                     # non-dict segments in the list
+            [{"type": "text"}],                 # a text segment with no "data"
+            [{"type": "at", "data": None}],     # a segment whose data is null
+            [{"type": "reply", "data": {}}],    # a reply with no id
+            {"not": "a list"},                  # a mapping, not a list
+        ]
+        for i, payload in enumerate(malformed):
+            space._on_message({**base, "message_id": f"m{i}", "message": payload})  # must not raise
+        # None of the malformed payloads carried text.
+        self.assertEqual([t["text"] for t in space.messages.values()], ["" for _ in malformed])
+
+    def test_a_string_message_and_well_formed_segments_still_read(self):
+        space = self._space()
+        base = {"message_type": "group", "group_id": "123", "user_id": "111"}
+        space._on_message({**base, "message_id": "s", "message": "plain text"})
+        self.assertEqual(space.messages["msg:s"]["text"], "plain text")
+        space._on_message({**base, "message_id": "a", "message": [
+            {"type": "at", "data": {"qq": "999"}}, {"type": "text", "data": {"text": "hi"}}]})
+        self.assertEqual(space.messages["msg:a"]["text"], "hi")
