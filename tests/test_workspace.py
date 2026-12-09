@@ -469,6 +469,28 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('"demo-branch"', rendered)
         self.assertIn('"dirty.txt"', rendered)
 
+    def test_git_snapshot_keeps_paths_that_contain_spaces(self):
+        import subprocess
+        from harness_workspace.worker import _git_snapshot
+
+        repo = self.base / "git-spaces"
+        repo.mkdir()
+        git_env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com",
+                   "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com"}
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), env=git_env, check=True, capture_output=True)
+        (repo / "my notes.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "my notes.txt"], cwd=str(repo), env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), env=git_env, check=True, capture_output=True)
+        (repo / "my notes.txt").write_text("v2\n", encoding="utf-8")   # modified, type "1"
+        (repo / "a draft.md").write_text("draft\n", encoding="utf-8")  # untracked, type "? "
+
+        snap = _git_snapshot(repo, git_env)
+        self.assertIsInstance(snap, dict)
+        self.assertEqual(snap["dirty"], 2)
+        # Full paths kept, not truncated at the space to "notes.txt" / "draft.md".
+        self.assertIn("my notes.txt", snap["changed"])
+        self.assertIn("a draft.md", snap["changed"])
+
     def test_project_workspaces_run_in_process_beyond_legacy_four_worker_cap(self):
         from harness.core.remote import RemoteEnvironment
 

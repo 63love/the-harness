@@ -61,7 +61,7 @@ def _git_snapshot(root: Path, env: dict[str, str]) -> dict | None:
     """Bounded single-call git status snapshot for the workspace root, or None outside a repo."""
     try:
         proc = subprocess.run(
-            ["git", "status", "--porcelain=v2", "--branch"],
+            ["git", "status", "--porcelain=v2", "--branch", "-z"],
             cwd=str(root), env=env, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=_GIT_SNAPSHOT_TIMEOUT, **hidden_window_kwargs(),
@@ -72,19 +72,36 @@ def _git_snapshot(root: Path, env: dict[str, str]) -> dict | None:
         return None
     branch, head, ab = None, None, None
     dirty_paths = []
-    for line in proc.stdout.splitlines():
-        if line.startswith("# branch.head "):
-            branch = line[14:].strip()
-        elif line.startswith("# branch.oid "):
-            oid = line[13:].strip()
-            head = None if oid == "(initial)" else oid[:7]
-        elif line.startswith("# branch.ab "):
-            ab = line[12:].strip()
-        elif line and not line.startswith("#"):
-            parts = line.split(" ")
-            path = parts[-1] if line.startswith("? ") else (line.split("\t", 1)[0].split(" ")[-1] if parts else "")
-            if path:
-                dirty_paths.append(path)
+    # --porcelain=v2 -z: NUL-terminated records, paths verbatim (no quoting, so a path may
+    # contain spaces). The path is the last space-delimited field of its record; a rename
+    # (type 2) is followed by its original path as a separate NUL field, which is skipped.
+    records = proc.stdout.split("\0")
+    index = 0
+    while index < len(records):
+        record = records[index]
+        index += 1
+        if not record or record.startswith("#"):
+            if record.startswith("# branch.head "):
+                branch = record[14:].strip()
+            elif record.startswith("# branch.oid "):
+                oid = record[13:].strip()
+                head = None if oid == "(initial)" else oid[:7]
+            elif record.startswith("# branch.ab "):
+                ab = record[12:].strip()
+            continue
+        if record[:2] in ("? ", "! "):
+            path = record[2:]
+        elif record.startswith("1 "):
+            path = record.split(" ", 8)[-1]
+        elif record.startswith("2 "):  # rename/copy: the original path follows as its own field
+            path = record.split(" ", 9)[-1]
+            index += 1
+        elif record.startswith("u "):  # unmerged
+            path = record.split(" ", 10)[-1]
+        else:
+            path = ""
+        if path:
+            dirty_paths.append(path)
     info = {}
     if branch:
         info["branch"] = branch
