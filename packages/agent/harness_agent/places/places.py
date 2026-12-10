@@ -734,7 +734,7 @@ class SpacePlace(Place):
         if self.key is not None and "--owner" not in args:
             # The identity this account belongs to may take the owner role there.
             args += ["--owner", self.key.identity]
-        from harness.paths import python_path
+        from harness.sdk import python_path
 
         log = Path(self.folder or ".") / "logs" / f"place-{self.id}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
