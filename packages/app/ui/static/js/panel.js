@@ -572,6 +572,7 @@ async function loadArtifactTab(app, chat, tab, key = panelKey(app, chat)) {
         return
     }
     tab.data.viewing = data
+    tab.data.artifactQuery = { identity: app.identity.id, chat }
     tab.data.error = null
     if (panelKey(app) === key && tabStore.activeTab(key) === tab) render(app, { force: false })
 }
@@ -1666,7 +1667,35 @@ function buildArtifactHtml(tab) {
         }
         return `<div class="art-wg">${bar}<div class="art-wg-stage"></div></div>`
     }
-    return `<div class="pane-scroll"><div class="art-view md">${markdown(viewing.text || '')}</div></div>`
+    const aq = tab && tab.data ? tab.data.artifactQuery : null
+    const resolveMediaSrc = aq
+        ? (target) => {
+            const rawTarget = String(target || '').trim()
+            if (!rawTarget) return ''
+            const clean = rawTarget.replace(/^\.[\\/]/, '')
+            const isSiblingArtifact = !/[\\/]/.test(clean) && !clean.includes('..') && !/^[a-zA-Z]:/.test(clean)
+            const tok = sessionKey()
+            if (isSiblingArtifact) {
+                const q = new URLSearchParams({
+                    identity: aq.identity || '',
+                    chat: aq.chat || '',
+                    name: clean,
+                    raw: '1',
+                })
+                if (tok) q.set('token', tok)
+                return `/api/app/artifact?${q.toString()}`
+            }
+            const q = new URLSearchParams({
+                identity: aq.identity || '',
+                ...(aq.chat ? { chat: aq.chat } : {}),
+                path: rawTarget,
+                raw: '1',
+            })
+            if (tok) q.set('token', tok)
+            return `/api/app/place_file?${q.toString()}`
+        }
+        : null
+    return `<div class="pane-scroll"><div class="art-view md">${markdown(viewing.text || '', resolveMediaSrc ? { resolveMediaSrc } : {})}</div></div>`
 }
 
 function buildBrowserHtml(app, tab) {
