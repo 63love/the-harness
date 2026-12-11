@@ -426,7 +426,7 @@ class Life(
 
     def _auto_resume_enabled(self) -> bool:
         try:
-            from harness.paths import data
+            from harness.sdk import data
             from harness.sdk import Settings
 
             val = (Settings(data()).get().get("agent") or {}).get("auto_resume")
