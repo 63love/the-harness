@@ -4,6 +4,15 @@ title: 变更记录
 
 以下记录各个公开版本的变更。
 
+## 0.91.0
+
+- 为 `run` 和 `replay` 新增 `--thinking` 参数以显示模型提供商返回的思考过程。ACP 思考分片按时间顺序输出且不重复汇总推理；普通文本、仅答案和 JSON 输出保持默认行为不变。
+- 在 ACP 和原生 API 后端的 1:1 私有主人消息回合中拒绝 `end_turn_silent`，避免回合中途（例如等待后台任务时）误调用而吞掉给主人的可见回复。
+- 在派发宿主工具前按声明的 JSON Schema 校验参数（返回结构化字段错误而非原始 Python `TypeError`），并在轨迹事件与回合摘要中显式呈现被中断或丢弃的工具调用（#566）。
+- OpenAI 兼容提供商（`openai_chat`，含 `custom`、`ollama` 等）现在默认开启 SSE 流式输出并附带 `stream_options.include_usage` 统计 token 用量（遇到拒绝该字段的严格网关时自动降级兼容）。可通过 `config.toml` 的 `model.stream` 或 `models.json` 单条模型的 `stream` 字段按需开关（同时作用于 `openai_chat` 与 `openrouter`）。
+- 终端详情视图（`Ctrl+O` / `/transcript`）现在会加载完整的模型调用详情与思考过程（不再显示被裁剪的空占位行），且多步工具调用回合在工具执行后也能保留非流式返回的思考内容。
+- 对齐终端 TUI 的 `general.thinking` 显示与设置契约及桌面端体验：`collapsed` 模式下普通回复与经典推理项渲染为单行 `· Thought` 标题；`expanded` 模式下在正文输出前将流式思考实时渲染在 `_working()` 上方；已落盘的 `task_step(kind="thought")` 行以限高多行弱化斜体显示（#614）。
+
 ## 0.90.0
 
 - 将审批安全扫描中的解释器检测限定在 heredoc 正文与常规说明参数之外，把 PowerShell/POSIX heredoc 剥离合并为单次扫描，补充 PowerShell `iex`/`invoke-expression` 检测，并加固内联解释器代码中的凭证路径拆分扫描。
