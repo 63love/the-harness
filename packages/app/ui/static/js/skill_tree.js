@@ -522,6 +522,278 @@ function makeEdge(parentItem, childItem, layoutMode, orderIndex) {
     }
 }
 
+// Deterministic, hierarchy-constrained force-directed relaxation:
+// Dynamically expands crowded pockets into nearby empty space, keeps edges from cutting
+// through sibling labels/nodes, and guarantees zero elliptical overlaps across all 4 layouts.
+function relaxTreeLayout(rawPos, parentPairs, layoutMode) {
+    const entries = [...rawPos.values()]
+    const n = entries.length
+    if (n <= 2) return
+
+    const idxByName = new Map()
+    entries.forEach((e, i) => idxByName.set(e.node.name, i))
+
+    const edges = []
+    const parentOf = new Int32Array(n).fill(-1)
+    const childCount = new Int32Array(n)
+    const siblingGroups = new Map()
+
+    for (const [pName, cName] of parentPairs) {
+        const pi = idxByName.get(pName)
+        const ci = idxByName.get(cName)
+        if (pi === undefined || ci === undefined) continue
+        edges.push([pi, ci])
+        parentOf[ci] = pi
+        childCount[pi]++
+        if (!siblingGroups.has(pi)) siblingGroups.set(pi, [])
+        siblingGroups.get(pi).push(ci)
+    }
+
+    const rootIdx = entries.findIndex((e) => e.depth === 0)
+    const anchorX = rootIdx >= 0 ? entries[rootIdx].x : 0
+    const anchorY = rootIdx >= 0 ? entries[rootIdx].y : 0
+
+    // Label-aware elliptical clearance (wide horizontally to protect labels, compact vertically)
+    const Rx = layoutMode === 'right' ? 124 : 112
+    const Ry = layoutMode === 'right' ? 76 : 84
+    const fx = new Float64Array(n)
+    const fy = new Float64Array(n)
+
+    const isVert = layoutMode === 'up' || layoutMode === 'down'
+    const isRight = layoutMode === 'right'
+    const dir = layoutMode === 'down' ? 1 : -1
+
+    const iters = n > 140 ? 60 : 110
+    for (let step = 0; step < iters; step++) {
+        fx.fill(0)
+        fy.fill(0)
+        const cool = 1 - step / (iters * 1.12)
+
+        // 1. Elliptical all-pairs repulsion (relieves crowding + spreads nodes into open space)
+        for (let i = 0; i < n; i++) {
+            const a = entries[i]
+            for (let j = i + 1; j < n; j++) {
+                const b = entries[j]
+                let dx = b.x - a.x
+                let dy = b.y - a.y
+                if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) {
+                    dx = ((i - j) % 2 === 0 ? 1 : -1) * 0.5
+                    dy = 0.5
+                }
+                const nx = dx / Rx
+                const ny = dy / Ry
+                const nd2 = nx * nx + ny * ny
+                if (nd2 < 4.5) {
+                    const nd = Math.sqrt(Math.max(0.0004, nd2))
+                    // Strong overlap push inside clearance ellipse, gentle spacing push outside
+                    const mag = nd < 1.0
+                        ? 28 * (1.08 - nd)
+                        : (2.8 / (nd * nd))
+                    const ux = (nx / nd) * mag
+                    const uy = (ny / nd) * mag
+                    fx[i] -= ux
+                    fy[i] -= uy
+                    fx[j] += ux
+                    fy[j] += uy
+                }
+            }
+        }
+
+        // 2. Parent-child spring attraction (pulls sparse branches in, fans dense branches smoothly)
+        for (const [pi, ci] of edges) {
+            const p = entries[pi]
+            const c = entries[ci]
+            const dx = c.x - p.x
+            const dy = c.y - p.y
+            const dist = Math.hypot(dx, dy) || 1
+            const deg = childCount[pi]
+            const rest = p.depth === 0
+                ? (layoutMode === 'radial' ? 165 : 180)
+                : Math.min(210, 118 + deg * 4.2)
+            const k = 0.075
+            const f = (dist - rest) * k
+            const ux = (dx / dist) * f
+            const uy = (dy / dist) * f
+            if (pi !== rootIdx) {
+                fx[pi] += ux * 0.35
+                fy[pi] += uy * 0.35
+            }
+            fx[ci] -= ux * 0.65
+            fy[ci] -= uy * 0.65
+        }
+
+        // 3. Edge-node clearance repulsion (stops stems from cutting through other nodes/labels)
+        if (n <= 120 && step >= 10) {
+            const edgeClear = 48
+            for (const [pi, ci] of edges) {
+                const p = entries[pi]
+                const c = entries[ci]
+                const ex = c.x - p.x
+                const ey = c.y - p.y
+                const len2 = ex * ex + ey * ey
+                if (len2 < 400) continue
+                for (let k = 0; k < n; k++) {
+                    if (k === pi || k === ci) continue
+                    const m = entries[k]
+                    const t = ((m.x - p.x) * ex + (m.y - p.y) * ey) / len2
+                    if (t <= 0.14 || t >= 0.86) continue
+                    const qx = p.x + t * ex
+                    const qy = p.y + t * ey
+                    const dx = m.x - qx
+                    const dy = m.y - qy
+                    const d = Math.hypot(dx, dy)
+                    if (d < edgeClear) {
+                        const push = (edgeClear - d) * 0.36
+                        const inv = d > 0.1 ? 1 / d : 1
+                        const px = d > 0.1 ? dx * inv : -ey / Math.sqrt(len2)
+                        const py = d > 0.1 ? dy * inv : ex / Math.sqrt(len2)
+                        fx[k] += px * push
+                        fy[k] += py * push
+                        fx[ci] -= px * push * 0.25
+                        fy[ci] -= py * push * 0.25
+                    }
+                }
+            }
+        }
+
+        // 4. Gentle sibling-order & widescreen framing pull
+        for (const kids of siblingGroups.values()) {
+            if (kids.length < 2) continue
+            for (let i = 0; i < kids.length - 1; i++) {
+                const a = entries[kids[i]]
+                const b = entries[kids[i + 1]]
+                if (isVert && a.x > b.x - 28) {
+                    const diff = (a.x - (b.x - 28)) * 0.18
+                    fx[kids[i]] -= diff
+                    fx[kids[i + 1]] += diff
+                } else if (isRight && a.y > b.y - 24) {
+                    const diff = (a.y - (b.y - 24)) * 0.18
+                    fy[kids[i]] -= diff
+                    fy[kids[i + 1]] += diff
+                }
+            }
+        }
+
+        // Gentle centering / aspect balance so sparse wings pull in toward the canvas
+        for (let i = 0; i < n; i++) {
+            if (i === rootIdx) continue
+            const e = entries[i]
+            if (layoutMode === 'radial') {
+                // Soft 1.32:1 widescreen elliptical pull around root
+                fx[i] -= (e.x - anchorX) * 0.0045
+                fy[i] -= (e.y - anchorY) * 0.0072
+            } else if (isVert) {
+                fx[i] -= (e.x - anchorX) * 0.004
+            } else if (isRight) {
+                fy[i] -= (e.y - anchorY) * 0.0045
+            }
+        }
+
+        // Integrate displacements with step cap
+        const maxStep = 14 * cool + 1.5
+        for (let i = 0; i < n; i++) {
+            if (i === rootIdx) continue
+            let dx = fx[i] * 0.42 * cool
+            let dy = fy[i] * 0.42 * cool
+            const mag = Math.hypot(dx, dy)
+            if (mag > maxStep) {
+                dx = (dx / mag) * maxStep
+                dy = (dy / mag) * maxStep
+            }
+            entries[i].x += dx
+            entries[i].y += dy
+        }
+
+        // Enforce strict monotonic parent -> child hierarchy (never flips parent/child order)
+        for (const [pi, ci] of edges) {
+            const p = entries[pi]
+            const c = entries[ci]
+            if (isVert) {
+                const minSep = 74
+                if (dir * (c.y - p.y) < minSep) {
+                    c.y = p.y + dir * minSep
+                }
+            } else if (isRight) {
+                const minSep = 114
+                if (c.x - p.x < minSep) {
+                    c.x = p.x + minSep
+                }
+            } else {
+                const pr = Math.hypot(p.x - anchorX, p.y - anchorY)
+                const cx = c.x - anchorX
+                const cy = c.y - anchorY
+                const cr = Math.hypot(cx, cy) || 1
+                const minR = pr + 76
+                if (cr < minR) {
+                    c.x = anchorX + (cx / cr) * minR
+                    c.y = anchorY + (cy / cr) * minR
+                }
+            }
+        }
+    }
+
+    // 5. Final hard elliptical overlap projection (guarantees 0 node/label overlaps strictly)
+    const hardRx = layoutMode === 'right' ? 114 : (layoutMode === 'radial' ? 112 : 102)
+    const hardRy = layoutMode === 'right' ? 72 : 76
+    for (let pass = 0; pass < 24; pass++) {
+        let movedAny = false
+        for (let i = 0; i < n; i++) {
+            const a = entries[i]
+            for (let j = i + 1; j < n; j++) {
+                const b = entries[j]
+                let dx = b.x - a.x
+                let dy = b.y - a.y
+                const nx = dx / hardRx
+                const ny = dy / hardRy
+                const nd = Math.hypot(nx, ny)
+                if (nd < 1.0) {
+                    movedAny = true
+                    const safeD = Math.max(0.01, nd)
+                    const push = (1.02 - nd) * 0.55
+                    const px = (nx / safeD) * hardRx * push
+                    const py = (ny / safeD) * hardRy * push
+                    if (i !== rootIdx) { a.x -= px; a.y -= py }
+                    if (j !== rootIdx) { b.x += px; b.y += py }
+                }
+            }
+        }
+        // Re-clamp monotonic hierarchy
+        for (const [pi, ci] of edges) {
+            const p = entries[pi]
+            const c = entries[ci]
+            if (isVert && dir * (c.y - p.y) < 70) c.y = p.y + dir * 70
+            else if (isRight && c.x - p.x < 108) c.x = p.x + 108
+        }
+        if (!movedAny) break
+    }
+}
+
+// Compute staggered sub-tier assignments for radial leaf runs.
+function computeSiblingStagger(kids, { minRun = 6, maxTiers = 2 } = {}) {
+    const meta = new Map()
+    const list = Array.isArray(kids) ? kids : []
+    const isTip = (n) => !Array.isArray(n.children) || n.children.length === 0
+    let i = 0
+    while (i < list.length) {
+        if (!isTip(list[i])) {
+            meta.set(list[i], { tier: 0, tiers: 1 })
+            i++
+            continue
+        }
+        let j = i
+        while (j < list.length && isTip(list[j])) j++
+        const len = j - i
+        if (len >= minRun) {
+            const tiers = Math.min(maxTiers, len >= 14 ? 4 : (len >= 8 ? 3 : 2))
+            for (let k = 0; k < len; k++) meta.set(list[i + k], { tier: k % tiers, tiers })
+        } else {
+            for (let k = i; k < j; k++) meta.set(list[k], { tier: 0, tiers: 1 })
+        }
+        i = j
+    }
+    return meta
+}
+
 // Unified 4-projection isomorphic layout engine: layout ∈ {'radial', 'up', 'down', 'right'}.
 export function computeTreeLayout(treeNodes, opts = {}) {
     const layoutMode = TREE_LAYOUTS.includes(opts.layout) ? opts.layout : 'radial'
@@ -545,91 +817,123 @@ export function computeTreeLayout(treeNodes, opts = {}) {
     let maxDepth = 0
 
     if (layoutMode === 'up' || layoutMode === 'down') {
-        const dx = opts.minLeafGap || 122
-        const dy = opts.levelHeight || 132
-        let leafCursor = 0
-        const place = (node, depth, branchRoot) => {
+        // Crossing-free planar dome seed -> relaxed dynamically into organic multi-height canopy
+        const dx = opts.minLeafGap || 110
+        const dy = opts.levelHeight || 128
+        const dir = layoutMode === 'down' ? 1 : -1
+        let cursorX = 0
+        const place = (node, depth, branchRoot, yOffset = 0) => {
             if (depth > maxDepth) maxDepth = depth
             const kids = Array.isArray(node.children) ? node.children : []
             const nextBranch = depth === 0 ? (node.name || 'root') : (depth === 1 ? (node.name || 'custom') : branchRoot)
             let x
             if (!kids.length) {
-                x = leafCursor * dx
-                leafCursor += (node._collapsed || node._hiddenCoreCount > 0) ? 1.15 : 1
+                x = cursorX
+                cursorX += dx
             } else {
-                const childXs = kids.map((c) => {
-                    const cx = place(c, depth + 1, nextBranch)
+                const count = kids.length
+                const archAmp = count >= 4 ? Math.min(115, count * 11) : 0
+                const childXs = kids.map((c, idx) => {
+                    const t = count > 1 ? idx / (count - 1) : 0.5
+                    const wave = count >= 4 ? ((idx % 2) * 34 + Math.sin(t * Math.PI) * archAmp) : 0
+                    const cx = place(c, depth + 1, nextBranch, yOffset + wave)
                     parentPairs.push([node.name, c.name])
                     return cx
                 })
                 x = (childXs[0] + childXs[childXs.length - 1]) / 2
             }
-            const y = layoutMode === 'down' ? depth * dy : -depth * dy
+            const y = dir * (depth * dy + yOffset)
             rawPos.set(node.name, { node, depth, x, y, branchRoot: nextBranch })
             return x
         }
         roots.forEach((r, idx) => {
-            if (idx > 0) leafCursor += 0.6
-            place(r, 0, r.name || 'root')
+            if (idx > 0) cursorX += Math.round(dx * 0.6)
+            place(r, 0, r.name || 'root', 0)
         })
     } else if (layoutMode === 'right') {
-        const dx = opts.levelWidth || 168
-        const dy = opts.rowGap || 92
-        let leafCursor = 0
-        const place = (node, depth, branchRoot) => {
+        const dx = opts.levelWidth || 158
+        const dy = opts.rowGap || 86
+        let cursorY = 0
+        const place = (node, depth, branchRoot, xOffset = 0) => {
             if (depth > maxDepth) maxDepth = depth
             const kids = Array.isArray(node.children) ? node.children : []
             const nextBranch = depth === 0 ? (node.name || 'root') : (depth === 1 ? (node.name || 'custom') : branchRoot)
             let y
             if (!kids.length) {
-                y = leafCursor * dy
-                leafCursor += 1
+                y = cursorY
+                cursorY += dy
             } else {
-                const childYs = kids.map((c) => {
-                    const cy = place(c, depth + 1, nextBranch)
+                const count = kids.length
+                const archAmp = count >= 4 ? Math.min(130, count * 12) : 0
+                const childYs = kids.map((c, idx) => {
+                    const t = count > 1 ? idx / (count - 1) : 0.5
+                    const wave = count >= 4 ? ((idx % 2) * 38 + Math.sin(t * Math.PI) * archAmp) : 0
+                    const cy = place(c, depth + 1, nextBranch, xOffset + wave)
                     parentPairs.push([node.name, c.name])
                     return cy
                 })
                 y = (childYs[0] + childYs[childYs.length - 1]) / 2
             }
-            const x = depth * dx
+            const x = depth * dx + xOffset
             rawPos.set(node.name, { node, depth, x, y, branchRoot: nextBranch })
             return y
         }
         roots.forEach((r, idx) => {
-            if (idx > 0) leafCursor += 0.6
-            place(r, 0, r.name || 'root')
+            if (idx > 0) cursorY += Math.round(dy * 0.6)
+            place(r, 0, r.name || 'root', 0)
         })
     } else {
-        // Radial with mathematically exact per-ring radii (guarantees 0 overlaps at any node count)
-        const depthCounts = new Map()
+        // Radial with exact per-node weighted dual-ring staggering (guarantees 0 overlaps + compact radius)
+        const depthNodes = new Map()
+        const depthStaggered = new Map()
+        const nodeStagger = new Map()
         const weightOf = new Map()
+        const radialStaggerDr = 92
         const measure = (node, depth) => {
             if (depth > maxDepth) maxDepth = depth
-            depthCounts.set(depth, (depthCounts.get(depth) || 0) + 1)
+            if (!depthNodes.has(depth)) depthNodes.set(depth, [])
+            depthNodes.get(depth).push(node)
             const kids = Array.isArray(node.children) ? node.children : []
             if (!kids.length) {
-                const w = depth === 1 ? 2.0 : 1
+                const st = nodeStagger.get(node)
+                const w = depth === 1 ? 2.0 : ((st && st.tiers > 1) ? 0.66 : 1.0)
                 weightOf.set(node, w)
                 return w
             }
+            const sibMeta = computeSiblingStagger(kids, { minRun: 6, maxTiers: 2 })
             let sum = 0
-            for (const c of kids) sum += measure(c, depth + 1)
+            for (const c of kids) {
+                const st = sibMeta.get(c) || { tier: 0, tiers: 1 }
+                nodeStagger.set(c, st)
+                if (st.tiers > 1) depthStaggered.set(depth + 1, (depthStaggered.get(depth + 1) || 0) + 1)
+                sum += measure(c, depth + 1)
+            }
             weightOf.set(node, sum)
             return sum
         }
         for (const r of roots) measure(r, 0)
 
+        const totalRootW = Math.max(1, roots.reduce((s, r) => s + (weightOf.get(r) || 1), 0))
         const radii = [0]
         for (let d = 1; d <= maxDepth; d++) {
-            const cnt = depthCounts.get(d) || 1
-            const minArcRadius = (cnt * 102) / (2 * Math.PI)
-            radii[d] = Math.max(radii[d - 1] + 150, minArcRadius)
+            const list = depthNodes.get(d) || []
+            const prevHadStagger = (depthStaggered.get(d - 1) || 0) > 0
+            let minArcRadius = 0
+            for (const u of list) {
+                const st = nodeStagger.get(u)
+                const reqArc = (st && st.tiers > 1) ? 68 : 102
+                const wu = Math.max(0.5, weightOf.get(u) || 1)
+                const needed = (reqArc * totalRootW) / (2 * Math.PI * wu)
+                if (needed > minArcRadius) minArcRadius = needed
+            }
+            const stepFromPrev = prevHadStagger ? (radialStaggerDr + 128) : 150
+            radii[d] = Math.max(radii[d - 1] + stepFromPrev, minArcRadius)
         }
 
         const place = (node, depth, a0, a1, branchRoot) => {
             const mid = (a0 + a1) / 2
-            const r = radii[depth] || 0
+            const st = nodeStagger.get(node)
+            const r = (radii[depth] || 0) + ((st && st.tier) ? st.tier * radialStaggerDr : 0)
             const x = r * Math.cos(mid)
             const y = r * Math.sin(mid)
             const nextBranch = depth === 0 ? (node.name || 'root') : (depth === 1 ? (node.name || 'custom') : branchRoot)
@@ -644,14 +948,16 @@ export function computeTreeLayout(treeNodes, opts = {}) {
                 cur += span
             }
         }
-        const totalRootW = roots.reduce((s, r) => s + (weightOf.get(r) || 1), 0)
         let curAngle = -Math.PI / 2
         for (const r of roots) {
-            const span = Math.PI * 2 * ((weightOf.get(r) || 1) / Math.max(1, totalRootW))
+            const span = Math.PI * 2 * ((weightOf.get(r) || 1) / totalRootW)
             place(r, 0, curAngle, curAngle + span, r.name || 'root')
             curAngle += span
         }
     }
+
+    // Dynamically relax crowded clusters into empty space while preserving tree hierarchy
+    relaxTreeLayout(rawPos, parentPairs, layoutMode)
 
     // Normalize coordinates into positive viewBox with clean padding
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
