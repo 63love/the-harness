@@ -3256,7 +3256,7 @@ class _LifeChatsMixin:
         into bounded reference context for the model without mutating the user's stored message."""
         if not text or "@" not in text:
             return ""
-        from harness import paths as harness_paths
+        from harness.sdk import home
 
         mention_re = re.compile(
             r"(?:^|(?<![A-Za-z0-9._%+-]))@(rule|memory|chat|artifact|file|skill):([^\s@,;:)\]}，。、；）】！？!?]+)",
@@ -3303,7 +3303,7 @@ class _LifeChatsMixin:
                     if sep and name and "/" not in name and "\\" not in name and ".." not in name:
                         target = None
                         if scope == "global" and name == "AGENTS.md":
-                            target = harness_paths.home() / name
+                            target = home() / name
                         elif scope == "project" and name in ("AGENTS.md", "CLAUDE.md") and folder is not None:
                             target = folder / name
                         elif scope == "persona" and name in ("IDENTITY.md", "SOUL.md", "USER.md", "MEMORY.md"):
