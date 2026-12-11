@@ -3,6 +3,7 @@ CHANGELOG from the change notes (tools/changes.py):
 
     python tools/release.py prepare [--dry-run]       # the release PR's versions and changelogs
     python tools/release.py check-pr --base origin/main  # a PR changes no version unless a release
+    python tools/release.py sync-registry --registry ../registry [--commit] [--json]
     python tools/release.py workspace --registry ../registry [--commit]
     python tools/release.py core --registry ../registry [--tests] [--commit]
 
@@ -29,6 +30,7 @@ Exit status 0 when it was published.
 """
 
 import argparse
+from graphlib import CycleError, TopologicalSorter
 import json
 import os
 from pathlib import Path
@@ -125,12 +127,164 @@ def release_core(registry: Path, *, tests: bool = False, log=print) -> dict:
         return publish_core(registry, wheel, log=log)
 
 
+def sync_registry(root: Path, registry: Path, *, test: bool = True, commit: bool = False, log=print) -> dict:
+    """Publish every clean, compatible package under `root` whose current version is not yet
+    in `registry/index.json`, in topological dependency order. Candidate publications are
+    verified and staged in a temporary copy first so a failure leaves `registry` untouched."""
+    from harness import __version__
+    from harness.packages.manifest import load
+    from harness.packages.registry import harness_fits, publish
+
+    registry = Path(registry).resolve()
+    everything = packages_in(root)
+    index = registry / "index.json"
+    existing = json.loads(index.read_text(encoding="utf-8")).get("packages", {}) if index.is_file() else {}
+    loaded: dict[str, tuple[Path, object]] = {}
+    published_now: list[dict] = []
+    skipped: list[dict] = []
+    failed: list[dict] = []
+
+    for name, folder in sorted(everything.items()):
+        try:
+            package = load(folder)
+        except ValueError as error:
+            failed.append({"name": name, "version": "", "error": f"invalid manifest: {error}"})
+            continue
+        loaded[name] = (folder, package)
+
+    by_pkg_name = {pkg.name: folder_name for folder_name, (_, pkg) in loaded.items()}
+    sorter = TopologicalSorter()
+    for folder_name in sorted(loaded):
+        _, pkg = loaded[folder_name]
+        deps = sorted(
+            by_pkg_name[dep]
+            for dep in pkg.depends
+            if dep in by_pkg_name and by_pkg_name[dep] != folder_name
+        )
+        sorter.add(folder_name, *deps)
+    try:
+        sorter.prepare()
+    except CycleError as error:
+        cycle_nodes = error.args[1] if len(error.args) > 1 and isinstance(error.args[1], list) else []
+        cycle_desc = " -> ".join(str(n) for n in cycle_nodes) if cycle_nodes else str(error)
+        failed.append({
+            "name": str(cycle_nodes[0]) if cycle_nodes else "packages",
+            "version": "",
+            "error": f"dependency cycle: {cycle_desc}",
+        })
+        return {"published": [], "skipped": skipped, "failed": failed}
+
+    ordered: list[str] = []
+    while sorter.is_active():
+        ready = sorted(sorter.get_ready())
+        ordered.extend(ready)
+        sorter.done(*ready)
+
+    staged: list[tuple[object, dict]] = []
+    with tempfile.TemporaryDirectory(prefix="harness-registry-sync-") as tmp_dir:
+        staging: Path | None = None
+        for folder_name in ordered:
+            folder, package = loaded[folder_name]
+            if package.version in (existing.get(package.name) or {}).get("versions", {}):
+                skipped.append({"name": package.name, "version": package.version, "reason": "already_published"})
+                continue
+            problems = check(folder, everything)
+            if problems:
+                skipped.append({
+                    "name": package.name,
+                    "version": package.version,
+                    "reason": "check_failed",
+                    "problems": len(problems),
+                })
+                continue
+            if not harness_fits({"harness": package.harness}, __version__):
+                skipped.append({
+                    "name": package.name,
+                    "version": package.version,
+                    "reason": "incompatible_harness",
+                    "harness": package.harness,
+                    "core": __version__,
+                })
+                continue
+            if not package.runs_here():
+                skipped.append({
+                    "name": package.name,
+                    "version": package.version,
+                    "reason": "unsupported_platform",
+                    "platforms": list(package.platforms),
+                })
+                continue
+            if staging is None:
+                staging = Path(tmp_dir) / "registry"
+                if registry.is_dir():
+                    shutil.copytree(registry, staging, ignore=shutil.ignore_patterns(".git"))
+                else:
+                    staging.mkdir(parents=True, exist_ok=True)
+            try:
+                clean_install(folder, staging, test=test, log=log)
+                row = publish(staging, folder, log=lambda message: None)
+            except (RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+                failed.append({"name": package.name, "version": package.version, "error": str(error)})
+                continue
+            staged.append((package, row))
+
+        if staged and not failed and staging is not None:
+            registry.mkdir(parents=True, exist_ok=True)
+            for package, row in staged:
+                target_dir = registry / package.name / package.version
+                target_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(staging / package.name / package.version, target_dir)
+                log(f"published {package.name} {package.version} ({row['sha256'][:12]})")
+                published_now.append({
+                    "name": package.name,
+                    "version": package.version,
+                    "file": row["file"],
+                    "sha256": row["sha256"],
+                })
+            shutil.copyfile(staging / "index.json", registry / "index.json")
+
+    if commit and published_now and not failed:
+        summary = ", ".join(f"{item['name']} {item['version']}" for item in published_now)
+        subprocess.run(["git", "add", "-A"], cwd=registry, check=True)
+        subprocess.run(["git", "commit", "-m", f"Publish {summary}"], cwd=registry, check=True)
+
+    return {"published": published_now, "skipped": skipped, "failed": failed}
+
+
+def _main_sync_registry(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="release.py sync-registry",
+                                     description="Publish all clean unpublished package versions to the registry")
+    parser.add_argument("--root", type=Path, default=PACKAGES)
+    parser.add_argument("--registry", type=Path, default=Path(os.environ.get("HARNESS_REGISTRY_DIR", "../registry")),
+                        help="a worktree of the registry branch (default $HARNESS_REGISTRY_DIR, else ../registry)")
+    parser.add_argument("--no-test", action="store_true", help="install packages without running their tests")
+    parser.add_argument("--commit", action="store_true", help="commit the registry checkout when packages are published")
+    parser.add_argument("--json", action="store_true", help="print the sync summary as JSON on stdout")
+    args = parser.parse_args(argv)
+    log = (lambda message: print(message, file=sys.stderr)) if args.json else print
+    report = sync_registry(args.root, args.registry, test=not args.no_test, commit=args.commit, log=log)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        for item in report["published"]:
+            print(f"published {item['name']} {item['version']}: {item['file']} ({item['sha256'][:12]})")
+        for item in report["skipped"]:
+            ver = f" {item['version']}" if item.get("version") else ""
+            print(f"skipped {item['name']}{ver}: {item['reason']}")
+        for item in report["failed"]:
+            ver = f" {item['version']}" if item.get("version") else ""
+            print(f"FAILED {item['name']}{ver}: {item['error']}", file=sys.stderr)
+    return 1 if report["failed"] else 0
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] in (["prepare"], ["check-pr"], ["detect-bump"], ["extract-notes"]):
         # Versions and changelogs from the change notes (tools/changes.py).
         from changes import main as changes
         return changes(argv)
+    if argv[:1] == ["sync-registry"]:
+        return _main_sync_registry(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("name", help="the package (its folder under packages/), or core: the harness's own wheel")
     parser.add_argument("--root", type=Path, default=PACKAGES)
