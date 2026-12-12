@@ -122,6 +122,7 @@ AGENT_CONTRACT_TESTS: tuple[str, ...] = (
     "test_tree_git_option_injection",
     "test_windows_isolation_and_codex_mcp_approval",
     "test_auto_title_fixes",
+    "test_bt_skill_waiting_protocol",
 )
 
 WINDOWS_CORE_TESTS: tuple[str, ...] = (
@@ -150,6 +151,7 @@ WINDOWS_CORE_TESTS: tuple[str, ...] = (
     "test_maintenance_scoped_eviction_readback_and_preview",
     "test_host_tool_validation",
     "test_registry_sync",
+    "test_bt_skill_waiting_protocol",
 )
 
 AGENT_PYTHONPATH_PARTS: tuple[str, ...] = (
