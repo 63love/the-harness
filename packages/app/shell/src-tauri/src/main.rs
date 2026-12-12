@@ -2596,3 +2596,4 @@ mod tests {
         }
     }
 }
+// Temporary CI path-gating test
